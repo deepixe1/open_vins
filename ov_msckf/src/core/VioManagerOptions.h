@@ -446,8 +446,12 @@ struct VioManagerOptions {
   /// Frequency we want to track images at (higher freq ones will be dropped)
   double track_frequency = 20.0;
 
-  /// Parameters used by our feature initialize / triangulator
+  /// Parameters used by our feature initialize / triangulator (shared defaults)
   ov_core::FeatureInitializerOptions featinit_options;
+
+  /// Per-updater triangulator options (default to featinit_options, optionally overridden by fi_msckf_* / fi_slam_*)
+  ov_core::FeatureInitializerOptions featinit_options_msckf;
+  ov_core::FeatureInitializerOptions featinit_options_slam;
 
   /**
    * @brief This function will load print out all parameters related to visual tracking
@@ -504,7 +508,16 @@ struct VioManagerOptions {
     PRINT_DEBUG("  - hist method: %d\n", (int)histogram_method);
     PRINT_DEBUG("  - knn ratio: %.3f\n", knn_ratio);
     PRINT_DEBUG("  - track frequency: %.1f\n", track_frequency);
-    featinit_options.print(parser);
+    PRINT_DEBUG("  - feature initializer (default):\n");
+    featinit_options.print(parser, "fi_");
+    if (parser != nullptr) {
+      featinit_options_msckf = featinit_options;
+      featinit_options_slam = featinit_options;
+    }
+    PRINT_DEBUG("  - feature initializer (MSCKF):\n");
+    featinit_options_msckf.print(parser, "fi_msckf_");
+    PRINT_DEBUG("  - feature initializer (SLAM):\n");
+    featinit_options_slam.print(parser, "fi_slam_");
   }
 
   // SIMULATOR ===============================
