@@ -89,6 +89,24 @@ public:
                         const Eigen::VectorXd &res, const Eigen::MatrixXd &R);
 
   /**
+   * @brief Performs a decoupled Joseph-form EKF update on the specified variables only.
+   *
+   * Sets the Kalman gain on all other state variables to zero so they are not shifted through
+   * cross-covariances, while consistently contracting cross-covariances with the updated variables
+   * and preserving covariance symmetry and positive definiteness.
+   *
+   * @param state Pointer to state
+   * @param H_order Variable ordering used in the Jacobian (updated directly)
+   * @param H Measurement Jacobian with respect to H_order
+   * @param res Measurement residual
+   * @param R Measurement covariance
+   * @param inflate_cov_diag Optional diagonal variance added to P_hh prior to update
+   */
+  static void EKFUpdateDecoupled(std::shared_ptr<State> state, const std::vector<std::shared_ptr<ov_type::Type>> &H_order,
+                                 const Eigen::MatrixXd &H, const Eigen::VectorXd &res, const Eigen::MatrixXd &R,
+                                 double inflate_cov_diag = 0.0);
+
+  /**
    * @brief This will set the initial covaraince of the specified state elements.
    * Will also ensure that proper cross-covariances are inserted.
    * @param state Pointer to state

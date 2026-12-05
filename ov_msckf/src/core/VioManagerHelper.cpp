@@ -32,6 +32,7 @@
 #include "state/Propagator.h"
 #include "state/State.h"
 #include "state/StateHelper.h"
+#include "update/UpdaterZeroVelocity.h"
 
 using namespace ov_core;
 using namespace ov_type;
@@ -129,6 +130,8 @@ bool VioManager::try_to_initialize(const ov_core::CameraData &message) {
       // If we are moving then don't do zero velocity update4
       if (state->_imu->vel().norm() > params.zupt_max_velocity) {
         has_moved_since_zupt = true;
+      } else if (updaterZUPT != nullptr) {
+        updaterZUPT->mark_stationary_initialized();
       }
 
       // Else we are good to go, print out our stats

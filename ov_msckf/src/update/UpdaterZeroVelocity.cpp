@@ -65,15 +65,18 @@ UpdaterZeroVelocity::UpdaterZeroVelocity(UpdaterOptions &options, NoiseManager &
   }
 }
 
-bool UpdaterZeroVelocity::detect_stationary(double previous, double timestamp, const std::vector<ImuData> &imu_recent) {
+bool UpdaterZeroVelocity::detect_stationary(std::shared_ptr<State> state, double timestamp, const std::vector<ImuData> &imu_recent) {
+  const double previous = state->_timestamp;
   const double interval = timestamp - previous;
   const double gravity = _gravity.norm();
-  // Reject impact and rotation from the raw samples, independently of the filter's velocity and biases.
+  const Eigen::Vector3d bg = state->_imu->bias_g();
+  // Reject impact and rotation from IMU samples using bias-compensated gyro and raw acceleration magnitude.
   const double imu_span = imu_recent.back().timestamp - imu_recent.front().timestamp;
   if (interval <= 0.0 || interval > 0.15 || imu_span < 0.9 * interval ||
-      std::any_of(imu_recent.begin(), imu_recent.end(), [gravity](const ImuData &sample) {
-        return !(sample.am.norm() < 2.0 * gravity && sample.wm.norm() < 0.3);
+      std::any_of(imu_recent.begin(), imu_recent.end(), [gravity, &bg](const ImuData &sample) {
+        return !(sample.am.norm() < 2.0 * gravity && (sample.wm - bg).norm() < 0.3);
       })) {
+    initialized_stationary.store(false, std::memory_order_release);
     stationary_since = -1.0;
     return false;
   }
@@ -85,7 +88,7 @@ bool UpdaterZeroVelocity::detect_stationary(double previous, double timestamp, c
     const auto &end = imu_recent[i];
     const double dt = end.timestamp - start.timestamp;
     mean_acceleration += 0.5 * dt * (start.am + end.am);
-    mean_angular_velocity += 0.5 * dt * (start.wm + end.wm);
+    mean_angular_velocity += 0.5 * dt * ((start.wm - bg) + (end.wm - bg));
   }
   const auto small_disparity = [&](double start) {
     double mean, stddev;
@@ -95,8 +98,15 @@ bool UpdaterZeroVelocity::detect_stationary(double previous, double timestamp, c
   };
   if (!(std::abs(mean_acceleration.norm() / imu_span - gravity) < 0.75 &&
         mean_angular_velocity.norm() / imu_span < 0.035 && small_disparity(previous))) {
+    initialized_stationary.store(false, std::memory_order_release);
     stationary_since = -1.0;
     return false;
+  }
+
+  // Static initialization already verified stationarity over the init window, so engage ZUPT immediately.
+  if (initialized_stationary.exchange(false, std::memory_order_acq_rel)) {
+    stationary_since = timestamp;
+    return true;
   }
 
   if (stationary_since < 0.0) {
@@ -107,11 +117,15 @@ bool UpdaterZeroVelocity::detect_stationary(double previous, double timestamp, c
   }
   // Check a longer baseline both on entry and while stationary to catch slow, sustained motion.
   const bool stationary = small_disparity(stationary_since);
-  if (last_zupt_count > 0) {
+  if (!stationary) {
+    stationary_since = -1.0;
+    return false;
+  }
+  if (last_zupt_count > 0 && state->_clones_IMU.find(stationary_since) == state->_clones_IMU.end()) {
     _db->cleanup_measurements_exact(stationary_since);
   }
-  stationary_since = stationary ? timestamp : previous;
-  return stationary;
+  stationary_since = timestamp;
+  return true;
 }
 
 bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timestamp) {
@@ -158,12 +172,13 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
     PRINT_WARNING(RED "[ZUPT]: There are no IMU data to check for zero velocity with!!\n" RESET);
     last_zupt_state_timestamp = 0.0;
     last_zupt_count = 0;
+    initialized_stationary.store(false, std::memory_order_release);
     stationary_since = -1.0;
     return false;
   }
 
   const bool explicit_velocity_update = _zupt_stationary_duration > 0.0;
-  if (explicit_velocity_update && !detect_stationary(state->_timestamp, timestamp, imu_recent)) {
+  if (explicit_velocity_update && !detect_stationary(state, timestamp, imu_recent)) {
     last_zupt_state_timestamp = 0.0;
     last_zupt_count = 0;
     return false;
@@ -341,11 +356,50 @@ bool UpdaterZeroVelocity::try_update(std::shared_ptr<State> state, double timest
     }
 
     // Finally move the state time forward
-    StateHelper::EKFUpdate(state, Hx_order, H, res, R);
-    if (explicit_velocity_update) {
-      constexpr double velocity_std = 0.01; // m/s once the camera and IMU confirm stationarity
+    if (!explicit_velocity_update) {
+      StateHelper::EKFUpdate(state, Hx_order, H, res, R);
+    } else {
+      constexpr double velocity_std = 0.05; // m/s for smooth multi-frame convergence
+      constexpr double max_coupled_velocity = 0.25; // m/s
+      constexpr double max_coupled_pos_jump = 0.03; // m
+      constexpr double chi2_v_thresh = 11.345; // 3-DOF 99% chi-squared quantile
+
+      // Guard the IMU zero-motion update ({q, bg, ba}) against large cross-covariance position jumps.
+      std::vector<std::shared_ptr<Type>> ph_order;
+      ph_order.reserve(1 + Hx_order.size());
+      ph_order.push_back(state->_imu->p());
+      ph_order.insert(ph_order.end(), Hx_order.begin(), Hx_order.end());
+      const Eigen::MatrixXd P_ph_marg = StateHelper::get_marginal_covariance(state, ph_order);
+      const Eigen::MatrixXd P_p_h = P_ph_marg.block(0, 3, 3, H.cols());
+      const Eigen::MatrixXd P_hh = P_ph_marg.block(3, 3, H.cols(), H.cols());
+      const Eigen::MatrixXd S_imu = H * P_hh * H.transpose() + R;
+      const Eigen::Vector3d predicted_dp_imu = P_p_h * H.transpose() * S_imu.llt().solve(res);
+      if (state->_imu->vel().norm() <= max_coupled_velocity && predicted_dp_imu.norm() <= max_coupled_pos_jump) {
+        StateHelper::EKFUpdate(state, Hx_order, H, res, R);
+      } else {
+        StateHelper::EKFUpdateDecoupled(state, Hx_order, H, res, R);
+      }
+
+      // Guard the explicit zero-velocity update ({v}) against large velocity drift or position jumps.
       const Eigen::Matrix3d velocity_covariance = velocity_std * velocity_std * Eigen::Matrix3d::Identity();
-      StateHelper::EKFUpdate(state, {state->_imu->v()}, Eigen::Matrix3d::Identity(), -state->_imu->vel(), velocity_covariance);
+      const Eigen::Vector3d v_res = -state->_imu->vel();
+      const double prior_v = v_res.norm();
+      const Eigen::MatrixXd P_pv_marg = StateHelper::get_marginal_covariance(state, {state->_imu->p(), state->_imu->v()});
+      const Eigen::Matrix3d P_pv = P_pv_marg.block<3, 3>(0, 3);
+      const Eigen::Matrix3d P_vv = P_pv_marg.block<3, 3>(3, 3);
+      const Eigen::Matrix3d S_v = P_vv + velocity_covariance;
+      const Eigen::Vector3d S_v_inv_res = S_v.llt().solve(v_res);
+      const Eigen::Vector3d predicted_dp = P_pv * S_v_inv_res;
+      const double chi2_v = v_res.dot(S_v_inv_res);
+
+      if (prior_v <= max_coupled_velocity && predicted_dp.norm() <= max_coupled_pos_jump && chi2_v <= chi2_v_thresh) {
+        StateHelper::EKFUpdate(state, {state->_imu->v()}, Eigen::Matrix3d::Identity(), v_res, velocity_covariance);
+      } else {
+        PRINT_WARNING(YELLOW "[ZUPT]: decoupled velocity update (prior |v|=%.3f m/s, pred |dp|=%.3f m, chi2=%.1f)\n" RESET, prior_v,
+                      predicted_dp.norm(), chi2_v);
+        const double inflate_diag = (chi2_v > chi2_v_thresh) ? (velocity_std * velocity_std) : 0.0;
+        StateHelper::EKFUpdateDecoupled(state, {state->_imu->v()}, Eigen::Matrix3d::Identity(), v_res, velocity_covariance, inflate_diag);
+      }
     }
     state->_timestamp = timestamp;
 

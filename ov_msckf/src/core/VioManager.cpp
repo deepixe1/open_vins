@@ -183,8 +183,9 @@ void VioManager::feed_measurement_imu(const ov_core::ImuData &message) {
   }
 
   // Push back to the zero velocity updater if it is enabled
+  // Keep feeding IMU during initialization so ZUPT has full coverage immediately after static init.
   // No need to push back if we are just doing the zv-update at the begining and we have moved
-  if (is_initialized_vio && updaterZUPT != nullptr && (!params.zupt_only_at_beginning || !has_moved_since_zupt)) {
+  if (updaterZUPT != nullptr && (!is_initialized_vio || !params.zupt_only_at_beginning || !has_moved_since_zupt)) {
     updaterZUPT->feed_imu(message, oldest_time);
   }
 }

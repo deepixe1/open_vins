@@ -196,6 +196,92 @@ void StateHelper::EKFUpdate(std::shared_ptr<State> state, const std::vector<std:
   }
 }
 
+void StateHelper::EKFUpdateDecoupled(std::shared_ptr<State> state, const std::vector<std::shared_ptr<ov_type::Type>> &H_order,
+                                     const Eigen::MatrixXd &H, const Eigen::VectorXd &res, const Eigen::MatrixXd &R,
+                                     double inflate_cov_diag) {
+
+  assert(!H_order.empty());
+  assert(res.rows() == R.rows());
+  assert(H.rows() == res.rows());
+
+  int h_size = 0;
+  std::vector<int> H_id;
+  H_id.reserve(H_order.size());
+  for (const auto &var : H_order) {
+    assert(var != nullptr);
+    H_id.push_back(h_size);
+    h_size += var->size();
+  }
+  assert(H.cols() == h_size);
+
+  const int total_size = state->_Cov.rows();
+
+  if (inflate_cov_diag > 0.0) {
+    for (const auto &var : H_order) {
+      state->_Cov.block(var->id(), var->id(), var->size(), var->size()).diagonal().array() += inflate_cov_diag;
+    }
+  }
+
+  Eigen::MatrixXd P_hh = StateHelper::get_marginal_covariance(state, H_order);
+  Eigen::MatrixXd S(R.rows(), R.rows());
+  S.triangularView<Eigen::Upper>() = H * P_hh * H.transpose();
+  S.triangularView<Eigen::Upper>() += R;
+
+  Eigen::MatrixXd Sinv = Eigen::MatrixXd::Identity(R.rows(), R.rows());
+  S.selfadjointView<Eigen::Upper>().llt().solveInPlace(Sinv);
+  Eigen::MatrixXd K_h = P_hh * H.transpose() * Sinv.selfadjointView<Eigen::Upper>();
+  Eigen::MatrixXd I_KH = Eigen::MatrixXd::Identity(h_size, h_size) - K_h * H;
+
+  // Joseph-form covariance update with zero gain on all variables outside H_order:
+  // P_oo' = P_oo, P_oh' = P_oh * (I - K_h * H)^T, P_hh' = (I - K_h * H) * P_hh * (I - K_h * H)^T + K_h * R * K_h^T.
+  Eigen::MatrixXd P_all_h(total_size, h_size);
+  for (size_t i = 0; i < H_order.size(); i++) {
+    P_all_h.block(0, H_id[i], total_size, H_order[i]->size()) =
+        state->_Cov.block(0, H_order[i]->id(), total_size, H_order[i]->size());
+  }
+  Eigen::MatrixXd P_all_h_new = P_all_h * I_KH.transpose();
+  for (size_t i = 0; i < H_order.size(); i++) {
+    state->_Cov.block(0, H_order[i]->id(), total_size, H_order[i]->size()) =
+        P_all_h_new.block(0, H_id[i], total_size, H_order[i]->size());
+    state->_Cov.block(H_order[i]->id(), 0, H_order[i]->size(), total_size) =
+        P_all_h_new.block(0, H_id[i], total_size, H_order[i]->size()).transpose();
+  }
+  Eigen::MatrixXd P_hh_new = I_KH * P_hh * I_KH.transpose() + K_h * R * K_h.transpose();
+  P_hh_new = 0.5 * (P_hh_new + P_hh_new.transpose());
+  for (size_t i = 0; i < H_order.size(); i++) {
+    for (size_t j = 0; j < H_order.size(); j++) {
+      state->_Cov.block(H_order[i]->id(), H_order[j]->id(), H_order[i]->size(), H_order[j]->size()) =
+          P_hh_new.block(H_id[i], H_id[j], H_order[i]->size(), H_order[j]->size());
+    }
+  }
+
+  Eigen::VectorXd diags = state->_Cov.diagonal();
+  bool found_neg = false;
+  for (int i = 0; i < diags.rows(); i++) {
+    if (diags(i) < 0.0) {
+      PRINT_WARNING(RED "StateHelper::EKFUpdateDecoupled() - diagonal at %d is %.2f\n" RESET, i, diags(i));
+      found_neg = true;
+    }
+  }
+  if (found_neg) {
+    std::exit(EXIT_FAILURE);
+  }
+
+  // Apply updates through the owning top-level state variables so composite states (e.g. IMU) stay synchronized.
+  Eigen::VectorXd dx_h = K_h * res;
+  Eigen::VectorXd dx = Eigen::VectorXd::Zero(total_size);
+  for (size_t i = 0; i < H_order.size(); i++) {
+    dx.block(H_order[i]->id(), 0, H_order[i]->size(), 1) = dx_h.block(H_id[i], 0, H_order[i]->size(), 1);
+  }
+  for (size_t i = 0; i < state->_variables.size(); i++) {
+    const auto &state_var = state->_variables.at(i);
+    const Eigen::VectorXd dx_var = dx.block(state_var->id(), 0, state_var->size(), 1);
+    if (!dx_var.isZero(0.0)) {
+      state_var->update(dx_var);
+    }
+  }
+}
+
 void StateHelper::set_initial_covariance(std::shared_ptr<State> state, const Eigen::MatrixXd &covariance,
                                          const std::vector<std::shared_ptr<ov_type::Type>> &order) {
 

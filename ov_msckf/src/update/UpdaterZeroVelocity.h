@@ -22,6 +22,7 @@
 #ifndef OV_MSCKF_UPDATER_ZEROVELOCITY_H
 #define OV_MSCKF_UPDATER_ZEROVELOCITY_H
 
+#include <atomic>
 #include <memory>
 #include <mutex>
 
@@ -113,6 +114,11 @@ public:
   }
 
   /**
+   * @brief Mark that the system has just completed static initialization so ZUPT can engage immediately.
+   */
+  void mark_stationary_initialized() { initialized_stationary.store(true, std::memory_order_release); }
+
+  /**
    * @brief Will first detect if the system is zero velocity, then will update.
    * @param state State of the filter
    * @param timestamp Next camera timestamp we want to see if we should propagate to.
@@ -121,7 +127,7 @@ public:
   bool try_update(std::shared_ptr<State> state, double timestamp);
 
 protected:
-  bool detect_stationary(double previous, double timestamp, const std::vector<ov_core::ImuData> &imu_recent);
+  bool detect_stationary(std::shared_ptr<State> state, double timestamp, const std::vector<ov_core::ImuData> &imu_recent);
 
   /// Options used during update (chi2 multiplier)
   UpdaterOptions _options;
@@ -149,6 +155,7 @@ protected:
 
   double _zupt_stationary_duration = 0.0;
   double stationary_since = -1.0;
+  std::atomic<bool> initialized_stationary{false};
 
   /// Chi squared 95th percentile table (lookup would be size of residual)
   std::map<int, double> chi_squared_table;
